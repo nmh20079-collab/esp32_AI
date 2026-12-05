@@ -15,27 +15,27 @@ from google.genai import types
 app = FastAPI()
 
 # --- Settings ---
-WAKE_WORDS = ["Nova ơi", "Nô va ơi", "Hey Nova", "Nova","Thanh"]
+WAKE_WORDS = ["Nova ơi", "Nô va ơi", "Hey Nova", "Nova"]
 MODELS_TO_TRY = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 APP_TOKEN = os.environ.get("APP_TOKEN", "")
 
-# --- Default Voice Settings (paste your tuned settings here to survive Render restarts) ---
+# --- Default Voice Settings (paste your tuned /tune settings here to survive restarts) ---
 VOICE_CONFIG = {
-    "voice": "vi-VN-HoaiMyNeural",  # Or "vi-VN-NamMinhNeural" for male voice
-    "rate": 0,
-    "pitch": 0,
-    "hp_hz": 200,
-    "clarity_db": 3.0,
-    "target_rms": 0.16,
-    "max_level": 0.38,
-    "drive": 0.0,
+    "voice": "vi-VN-HoaiMyNeural",  # Or "vi-VN-NamMinhNeural" / "en-US-AriaNeural"
+    "rate": 0,                      # -25 to +25 (%)
+    "pitch": 0,                     # -15 to +15 (Hz)
+    "hp_hz": 200,                   # High-pass bass cut (Hz) - stops small speaker rattle
+    "clarity_db": 3.0,              # Vocal presence boost at 3 kHz (dB)
+    "target_rms": 0.16,             # Average loudness
+    "max_level": 0.38,              # Hard volume ceiling (lower if speaker clips)
+    "drive": 0.0,                   # 0.0 = pure clean limiter (0% harmonic distortion)
 }
 
 
 class VoiceSettings(BaseModel):
-    voice: str = "en-US-AriaNeural"
+    voice: str = "vi-VN-HoaiMyNeural"
     rate: int = 0
     pitch: int = 0
     hp_hz: float = 200.0
@@ -43,7 +43,7 @@ class VoiceSettings(BaseModel):
     target_rms: float = 0.16
     max_level: float = 0.38
     drive: float = 0.0
-    test_text: str = "Hello! Testing my voice clarity on the speaker. One, two, three."
+    test_text: str = "Xin chào! Đây là bài kiểm tra độ rõ của loa trên ESP32."
 
 
 def check_token(request: Request) -> bool:
@@ -64,16 +64,49 @@ def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
+def clean_mic_pcm16k(raw_pcm: bytes) -> tuple[bytes, bool]:
+    """Removes low rumble (<100Hz), rejects empty/rumble clips, and boosts quiet voices up to 8x."""
+    usable = len(raw_pcm) - (len(raw_pcm) % 2)
+    if usable < 6400:  # < 0.2 s at 16 kHz
+        return b"", False
+
+    samples = np.frombuffer(raw_pcm[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+    samples = samples - float(np.mean(samples))
+
+    # 100 Hz high-pass removes fan hum, desk thumps, and motor rumble
+    n = len(samples)
+    freqs = np.fft.rfftfreq(n, d=1.0 / 16000.0)
+    spec = np.fft.rfft(samples)
+    hp_gain = 1.0 / np.sqrt(1.0 + (100.0 / np.maximum(freqs, 1e-3)) ** 4)
+    hp_gain[0] = 0.0
+    spec *= hp_gain
+    samples = np.fft.irfft(spec, n=n).astype(np.float32)
+
+    # Measure speech energy after removing rumble (drop quiet false triggers before calling Gemini)
+    rms = float(np.sqrt(np.mean(samples ** 2))) + 1e-6
+    peak_raw = float(np.max(np.abs(samples)))
+    if rms < 0.008 and peak_raw < 0.04:
+        return b"", False
+
+    # Auto-gain (capped at 8x so silence isn't amplified into loud hiss) + clean peak guard
+    gain = min(8.0, 0.12 / rms)
+    samples = samples * gain
+    peak = float(np.max(np.abs(samples))) + 1e-6
+    if peak > 0.90:
+        samples = samples * (0.90 / peak)
+
+    cleaned = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+    return cleaned.tobytes(), True
+
+
 def process_pcm16k(raw_pcm: bytes, cfg: dict) -> bytes:
     """Applies studio-style EQ and clean limiting tuned for small 16kHz speakers."""
     samples = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
     if len(samples) == 0:
         return b""
 
-    # 1. Remove DC offset
     samples = samples - float(np.mean(samples))
 
-    # 2. Zero-phase FFT EQ (High-pass bass cut + 3 kHz vocal clarity boost)
     n = len(samples)
     freqs = np.fft.rfftfreq(n, d=1.0 / 16000.0)
     spec = np.fft.rfft(samples)
@@ -91,12 +124,10 @@ def process_pcm16k(raw_pcm: bytes, cfg: dict) -> bytes:
 
     samples = np.fft.irfft(spec, n=n).astype(np.float32)
 
-    # 3. Normalize vocal loudness
     rms = float(np.sqrt(np.mean(samples ** 2))) + 1e-6
     target_rms = float(cfg.get("target_rms", 0.16))
     samples = samples * (target_rms / rms)
 
-    # 4. Clean peak limiter (drive == 0) or soft knee saturation (drive > 0)
     max_level = max(0.05, min(0.95, float(cfg.get("max_level", 0.38))))
     drive = float(cfg.get("drive", 0.0))
     if drive > 0.05:
@@ -115,7 +146,7 @@ async def text_to_pcm16k_mono(text: str, cfg: dict | None = None) -> bytes:
     c = cfg or VOICE_CONFIG
     rate_str = f"{int(c.get('rate', 0)):+d}%"
     pitch_str = f"{int(c.get('pitch', 0)):+d}Hz"
-    voice = c.get("voice", "en-US-AriaNeural")
+    voice = c.get("voice", "vi-VN-HoaiMyNeural")
 
     communicate = edge_tts.Communicate(text, voice, rate=rate_str, pitch=pitch_str)
     mp3_bytes = bytearray()
@@ -183,21 +214,21 @@ TUNER_HTML = r"""<!DOCTYPE html>
   <input id="token" type="password" placeholder="Enter your APP_TOKEN" />
 
   <div class="presets">
-    <button onclick="applyPreset('clear')">Crystal Clear (0% Clip)</button>
-    <button onclick="applyPreset('tiny')">Tiny Speaker Anti-Rattle</button>
-    <button onclick="applyPreset('loud')">Louder &amp; Punchy</button>
     <button onclick="applyPreset('vi')">Vietnamese Clear</button>
+    <button onclick="applyPreset('tiny')">Tiny Speaker Anti-Rattle</button>
+    <button onclick="applyPreset('clear')">English Crystal Clear</button>
+    <button onclick="applyPreset('loud')">Louder &amp; Punchy</button>
   </div>
 
   <label>TTS Voice</label>
   <select id="voice">
-    <option value="en-US-AriaNeural">en-US-AriaNeural (Female, Crisp)</option>
-    <option value="en-US-JennyNeural">en-US-JennyNeural (Female, Natural)</option>
-    <option value="en-US-AndrewNeural">en-US-AndrewNeural (Male, Clear)</option>
-    <option value="en-US-GuyNeural">en-US-GuyNeural (Male, Warm)</option>
-    <option value="en-GB-SoniaNeural">en-GB-SoniaNeural (UK Female)</option>
     <option value="vi-VN-HoaiMyNeural">vi-VN-HoaiMyNeural (Vietnamese Female)</option>
     <option value="vi-VN-NamMinhNeural">vi-VN-NamMinhNeural (Vietnamese Male)</option>
+    <option value="en-US-AriaNeural">en-US-AriaNeural (English Female, Crisp)</option>
+    <option value="en-US-JennyNeural">en-US-JennyNeural (English Female, Natural)</option>
+    <option value="en-US-AndrewNeural">en-US-AndrewNeural (English Male, Clear)</option>
+    <option value="en-US-GuyNeural">en-US-GuyNeural (English Male, Warm)</option>
+    <option value="en-GB-SoniaNeural">en-GB-SoniaNeural (UK Female)</option>
   </select>
 
   <label>Speech Speed <span class="val" id="v_rate">0%</span></label>
@@ -222,7 +253,7 @@ TUNER_HTML = r"""<!DOCTYPE html>
   <input id="drive" type="range" min="0" max="1.6" step="0.1" value="0" />
 
   <label>Test Sentence</label>
-  <textarea id="test_text" rows="2">Hello! Testing my voice clarity on the speaker. One, two, three.</textarea>
+  <textarea id="test_text" rows="2">Xin chào! Đây là bài kiểm tra độ rõ của loa trên ESP32.</textarea>
 
   <button class="primary" onclick="saveAndPreview()">Apply Live to ESP32 &amp; Preview Here</button>
   <audio id="player" controls></audio>
@@ -237,11 +268,14 @@ TUNER_HTML = r"""<!DOCTYPE html>
 <script>
 const FIELDS = ["rate", "pitch", "hp_hz", "clarity_db", "target_rms", "max_level", "drive"];
 const PRESETS = {
-  clear: { voice: "en-US-AriaNeural", rate: 0, pitch: 0, hp_hz: 200, clarity_db: 3.0, target_rms: 0.16, max_level: 0.38, drive: 0.0 },
-  tiny:  { voice: "en-US-AriaNeural", rate: -5, pitch: 4, hp_hz: 280, clarity_db: 4.5, target_rms: 0.14, max_level: 0.30, drive: 0.0 },
-  loud:  { voice: "en-US-AndrewNeural", rate: 0, pitch: 0, hp_hz: 220, clarity_db: 3.5, target_rms: 0.22, max_level: 0.50, drive: 1.0 },
   vi:    { voice: "vi-VN-HoaiMyNeural", rate: 0, pitch: 0, hp_hz: 200, clarity_db: 3.0, target_rms: 0.16, max_level: 0.38, drive: 0.0,
-           test_text: "Xin chào! Đây là bài kiểm tra độ rõ của loa trên ESP32." }
+           test_text: "Xin chào! Đây là bài kiểm tra độ rõ của loa trên ESP32." },
+  tiny:  { voice: "vi-VN-HoaiMyNeural", rate: -5, pitch: 4, hp_hz: 280, clarity_db: 4.5, target_rms: 0.14, max_level: 0.30, drive: 0.0,
+           test_text: "Xin chào! Loa nhỏ nghe rất rõ và không bị rè." },
+  clear: { voice: "en-US-AriaNeural", rate: 0, pitch: 0, hp_hz: 200, clarity_db: 3.0, target_rms: 0.16, max_level: 0.38, drive: 0.0,
+           test_text: "Hello! Testing my voice clarity on the speaker. One, two, three." },
+  loud:  { voice: "vi-VN-NamMinhNeural", rate: 0, pitch: 0, hp_hz: 220, clarity_db: 3.5, target_rms: 0.22, max_level: 0.48, drive: 0.9,
+           test_text: "Xin chào! Giọng nói rõ ràng và âm lượng lớn hơn." }
 };
 
 function getPayload() {
@@ -254,7 +288,7 @@ function getPayload() {
     target_rms: parseFloat(document.getElementById("target_rms").value),
     max_level: parseFloat(document.getElementById("max_level").value),
     drive: parseFloat(document.getElementById("drive").value),
-    test_text: document.getElementById("test_text").value.trim() || "Testing voice clarity."
+    test_text: document.getElementById("test_text").value.trim() || "Xin chào!"
   };
 }
 
@@ -302,7 +336,7 @@ async function saveAndPreview() {
     const player = document.getElementById("player");
     player.src = URL.createObjectURL(blob);
     await player.play();
-    status.textContent = "Saved live! Now press BOOT on your ESP32 to hear these exact settings.";
+    status.textContent = "Saved live! Now tap or hold BOOT on your ESP32 to hear these settings.";
   } catch (err) {
     status.textContent = "Request failed: " + err;
   }
@@ -356,20 +390,17 @@ async def update_and_preview_voice(settings: VoiceSettings, request: Request):
     if not check_token(request):
         return Response(content="Invalid APP_TOKEN", status_code=401)
 
-    # Save live settings immediately for the ESP32
     VOICE_CONFIG.update(settings.model_dump(exclude={"test_text"}))
-
-    # Return the exact processed 16 kHz audio as WAV so you hear what the ESP32 receives
     pcm = await text_to_pcm16k_mono(settings.test_text, VOICE_CONFIG)
     wav_bytes = pcm16_to_wav(pcm, sample_rate=16000)
     return Response(content=wav_bytes, media_type="audio/wav")
+
 
 @app.get("/greeting")
 async def greeting_endpoint(request: Request):
     if not check_token(request):
         return Response(content="Unauthorized", status_code=401)
 
-    # Keeps your /tune EQ & volume settings while ensuring a Vietnamese voice
     cfg = dict(VOICE_CONFIG)
     if not str(cfg.get("voice", "")).startswith("vi-VN"):
         cfg["voice"] = "vi-VN-HoaiMyNeural"
@@ -380,6 +411,7 @@ async def greeting_endpoint(request: Request):
     payload = struct.pack("<I", len(text_bytes)) + text_bytes + reply_pcm
     return Response(content=payload, media_type="application/octet-stream")
 
+
 @app.post("/chat")
 async def chat_endpoint(request: Request):
     try:
@@ -387,26 +419,29 @@ async def chat_endpoint(request: Request):
             return Response(content="Unauthorized", status_code=401)
 
         raw_pcm = await request.body()
-        if len(raw_pcm) < 6400:
+        cleaned_pcm, has_speech = clean_mic_pcm16k(raw_pcm)
+        if not has_speech:
+            print("Dropped empty/rumble clip before Gemini")
             return Response(content=b"\x00\x00\x00\x00", media_type="application/octet-stream")
 
-        wav_bytes = pcm16_to_wav(raw_pcm, sample_rate=16000)
+        wav_bytes = pcm16_to_wav(cleaned_pcm, sample_rate=16000)
         skip_wake = request.headers.get("x-skip-wakeword") == "1"
 
         if skip_wake:
             prompt = (
-                "Listen to the audio clip (likely Vietnamese).\n"
+                "Listen to the audio clip (Vietnamese or English).\n"
                 "1. If it is only silence, background noise, or unintelligible, reply with ONLY: IGNORE\n"
-                "2. Otherwise, reply in natural, conversational Vietnamese in 1-2 short sentences "
-                "(max 150 chars, plain text, no markdown or emojis)."
+                "2. Otherwise, reply naturally in the same language (prefer Vietnamese if spoken in Vietnamese) "
+                "in 1-2 short conversational sentences (max 150 chars, plain text, no markdown or emojis)."
             )
         else:
             prompt = (
-                f"Listen to the audio clip (likely Vietnamese). The wake words are: {', '.join(WAKE_WORDS)}.\n"
-                "1. If the speaker does NOT say one of the wake words (or it is just noise), reply with ONLY: IGNORE\n"
+                f"Listen to the audio clip (Vietnamese or English). The wake words are: {', '.join(WAKE_WORDS)} "
+                "(accept phonetically close pronunciations like 'No va oi', 'Lova oi', 'Hey No va').\n"
+                "1. If the speaker does NOT say a wake word (or it is just noise), reply with ONLY: IGNORE\n"
                 "2. If the speaker ONLY says the wake word with no question or request, reply with ONLY: WAKE_ONLY\n"
-                "3. Otherwise, ignore the wake word and answer their request in natural, conversational Vietnamese "
-                "in 1-2 short sentences (max 150 chars, plain text, no markdown or emojis)."
+                "3. Otherwise, ignore the wake word and answer their request naturally in the same language "
+                "in 1-2 short conversational sentences (max 150 chars, plain text, no markdown or emojis)."
             )
 
         audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
@@ -435,6 +470,7 @@ async def chat_endpoint(request: Request):
 
         if tag == "WAKE_ONLY":
             return await pack_reply("Mình nghe đây!", follow_up=True)
+
         return await pack_reply(reply_text, follow_up=False)
 
     except Exception as e:
