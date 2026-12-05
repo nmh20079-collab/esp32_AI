@@ -15,7 +15,7 @@ from google.genai import types
 app = FastAPI()
 
 # --- Settings ---
-WAKE_WORDS = ["Nova ơi", "Nô va ơi", "Hey Nova", "Nova","Thanh"]
+WAKE_WORDS = ["Nova ơi", "Nô va ơi", "Hey Nova", "Nova","Duy"]
 MODELS_TO_TRY = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
