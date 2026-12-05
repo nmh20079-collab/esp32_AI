@@ -1,5 +1,8 @@
+from collections import deque
+from datetime import datetime, timedelta, timezone
 import io
 import os
+import re
 import struct
 import traceback
 import wave
@@ -17,20 +20,26 @@ app = FastAPI()
 # --- Settings ---
 WAKE_WORDS = ["Nova ơi", "Nô va ơi", "Hey Nova", "Nova"]
 MODELS_TO_TRY = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
+VALID_EMOTIONS = {"happy", "sad", "angry", "surprised", "love", "confused", "sleepy", "neutral"}
+VN_TZ = timezone(timedelta(hours=7))
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 APP_TOKEN = os.environ.get("APP_TOKEN", "")
+
+# --- In-Memory Hearing Log (last 15 clips, ~4-6 MB RAM max) ---
+HEARING_HISTORY = deque(maxlen=15)
+NEXT_EVENT_ID = 1
 
 # --- Default Voice Settings (paste your tuned /tune settings here to survive restarts) ---
 VOICE_CONFIG = {
     "voice": "vi-VN-HoaiMyNeural",  # Or "vi-VN-NamMinhNeural" / "en-US-AriaNeural"
     "rate": 0,                      # -25 to +25 (%)
     "pitch": 0,                     # -15 to +15 (Hz)
-    "hp_hz": 200,                   # High-pass bass cut (Hz) - stops small speaker rattle
+    "hp_hz": 200,                   # High-pass bass cut (Hz)
     "clarity_db": 3.0,              # Vocal presence boost at 3 kHz (dB)
     "target_rms": 0.16,             # Average loudness
-    "max_level": 0.38,              # Hard volume ceiling (lower if speaker clips)
-    "drive": 0.0,                   # 0.0 = pure clean limiter (0% harmonic distortion)
+    "max_level": 0.38,              # Hard volume ceiling
+    "drive": 0.0,                   # 0.0 = pure clean limiter
 }
 
 
@@ -46,10 +55,75 @@ class VoiceSettings(BaseModel):
     test_text: str = "Xin chào! Đây là bài kiểm tra độ rõ của loa trên ESP32."
 
 
-def check_token(request: Request) -> bool:
+def check_token(request: Request, allow_query: bool = False) -> bool:
     if not APP_TOKEN:
         return True
-    return request.headers.get("x-app-token") == APP_TOKEN
+    if request.headers.get("x-app-token") == APP_TOKEN:
+        return True
+    if allow_query and request.query_params.get("token") == APP_TOKEN:
+        return True
+    return False
+
+
+def log_hearing_event(
+    mode: str,
+    status: str,
+    heard: str,
+    emotion: str,
+    reply: str,
+    stats: dict,
+    raw_wav: bytes,
+    clean_wav: bytes,
+):
+    global NEXT_EVENT_ID
+    event = {
+        "id": NEXT_EVENT_ID,
+        "time": datetime.now(VN_TZ).strftime("%H:%M:%S"),
+        "mode": mode,
+        "status": status,
+        "heard": heard,
+        "emotion": emotion,
+        "reply": reply,
+        "duration_s": round(stats.get("duration_s", 0.0), 2),
+        "rms": round(stats.get("rms", 0.0), 4),
+        "peak": round(stats.get("peak", 0.0), 3),
+        "has_raw": len(raw_wav) > 44,
+        "has_clean": len(clean_wav) > 44,
+        "raw_wav": raw_wav,
+        "clean_wav": clean_wav,
+    }
+    NEXT_EVENT_ID += 1
+    HEARING_HISTORY.appendleft(event)
+
+
+def parse_emotion_and_text(raw_text: str) -> tuple[str, str]:
+    """Extracts leading [EMOTION] tag and returns (emotion_lower, spoken_text)."""
+    m = re.match(r"^\s*\[([A-Za-z]+)\]\s*(.*)$", raw_text.strip(), flags=re.DOTALL)
+    if m:
+        emo = m.group(1).lower()
+        body = m.group(2).strip()
+        if emo in VALID_EMOTIONS:
+            return emo, body
+    return "neutral", raw_text.strip()
+
+
+def parse_heard_and_reply(raw_text: str) -> tuple[str, str]:
+    """Parses Gemini's 2-line HEARD / REPLY output."""
+    heard = ""
+    reply = ""
+    for line in raw_text.splitlines():
+        clean_line = line.strip().lstrip("*- ").strip()
+        clean_line = re.sub(r"^\*\*(HEARD|REPLY)\*\*\s*:", r"\1:", clean_line, flags=re.IGNORECASE)
+        if re.match(r"^HEARD\s*:", clean_line, flags=re.IGNORECASE):
+            heard = re.sub(r"^HEARD\s*:\s*", "", clean_line, flags=re.IGNORECASE).strip()
+        elif re.match(r"^REPLY\s*:", clean_line, flags=re.IGNORECASE):
+            reply = re.sub(r"^REPLY\s*:\s*", "", clean_line, flags=re.IGNORECASE).strip()
+
+    if not reply:
+        reply = raw_text.strip().replace("\n", " ")
+    if not heard:
+        heard = "(không có bản chép lời)"
+    return heard, reply
 
 
 def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
@@ -64,16 +138,16 @@ def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-def clean_mic_pcm16k(raw_pcm: bytes) -> tuple[bytes, bool]:
+def clean_mic_pcm16k(raw_pcm: bytes) -> tuple[bytes, bool, dict]:
     """Removes low rumble (<100Hz), rejects empty/rumble clips, and boosts quiet voices up to 8x."""
     usable = len(raw_pcm) - (len(raw_pcm) % 2)
+    duration_s = usable / 32000.0
     if usable < 6400:  # < 0.2 s at 16 kHz
-        return b"", False
+        return b"", False, {"duration_s": duration_s, "rms": 0.0, "peak": 0.0}
 
     samples = np.frombuffer(raw_pcm[:usable], dtype=np.int16).astype(np.float32) / 32768.0
     samples = samples - float(np.mean(samples))
 
-    # 100 Hz high-pass removes fan hum, desk thumps, and motor rumble
     n = len(samples)
     freqs = np.fft.rfftfreq(n, d=1.0 / 16000.0)
     spec = np.fft.rfft(samples)
@@ -82,13 +156,13 @@ def clean_mic_pcm16k(raw_pcm: bytes) -> tuple[bytes, bool]:
     spec *= hp_gain
     samples = np.fft.irfft(spec, n=n).astype(np.float32)
 
-    # Measure speech energy after removing rumble (drop quiet false triggers before calling Gemini)
     rms = float(np.sqrt(np.mean(samples ** 2))) + 1e-6
     peak_raw = float(np.max(np.abs(samples)))
-    if rms < 0.008 and peak_raw < 0.04:
-        return b"", False
+    stats = {"duration_s": duration_s, "rms": rms, "peak": peak_raw}
 
-    # Auto-gain (capped at 8x so silence isn't amplified into loud hiss) + clean peak guard
+    if rms < 0.008 and peak_raw < 0.04:
+        return b"", False, stats
+
     gain = min(8.0, 0.12 / rms)
     samples = samples * gain
     peak = float(np.max(np.abs(samples))) + 1e-6
@@ -96,7 +170,7 @@ def clean_mic_pcm16k(raw_pcm: bytes) -> tuple[bytes, bool]:
         samples = samples * (0.90 / peak)
 
     cleaned = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
-    return cleaned.tobytes(), True
+    return cleaned.tobytes(), True, stats
 
 
 def process_pcm16k(raw_pcm: bytes, cfg: dict) -> bytes:
@@ -166,15 +240,183 @@ async def text_to_pcm16k_mono(text: str, cfg: dict | None = None) -> bytes:
     return process_pcm16k(bytes(pcm_out), c)
 
 
-async def pack_reply(reply_text: str, follow_up: bool = False) -> Response:
+async def pack_reply(
+    reply_text: str,
+    follow_up: bool = False,
+    emotion: str = "neutral",
+    unclear: bool = False,
+) -> Response:
+    emo = emotion if emotion in VALID_EMOTIONS else "neutral"
     reply_pcm = await text_to_pcm16k_mono(reply_text)
     text_bytes = reply_text.encode("utf-8")
     payload = struct.pack("<I", len(text_bytes)) + text_bytes + reply_pcm
-    headers = {"X-Follow-Up": "1"} if follow_up else {}
+    headers = {"X-Emotion": emo}
+    if follow_up:
+        headers["X-Follow-Up"] = "1"
+    if unclear:
+        headers["X-Unclear"] = "1"
     return Response(content=payload, media_type="application/octet-stream", headers=headers)
 
 
-# --- Web Voice Tuner UI ---
+# --- Live Hearing Monitor UI (/monitor) ---
+MONITOR_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ESP32 Live Hearing Monitor</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 16px; }
+  .wrap { max-width: 720px; margin: 0 auto; }
+  .top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+  h1 { font-size: 1.3rem; margin: 0; color: #38bdf8; }
+  a.nav { color: #93c5fd; text-decoration: none; font-size: .9rem; border: 1px solid #334155; padding: 6px 12px; border-radius: 8px; }
+  a.nav:hover { background: #1e293b; }
+  .bar { background: #1e293b; border-radius: 12px; padding: 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+  input[type=password] { flex: 1; min-width: 170px; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 8px 10px; }
+  button { cursor: pointer; border: none; border-radius: 8px; padding: 8px 12px; font-weight: 600; background: #0284c7; color: #fff; }
+  button.sec { background: #334155; }
+  button.danger { background: #b91c1c; }
+  .status { font-size: .85rem; color: #94a3b8; margin-bottom: 10px; }
+  .card { background: #1e293b; border-radius: 12px; padding: 14px; margin-bottom: 12px; border-left: 4px solid #38bdf8; }
+  .card.IGNORED, .card.DROPPED_QUIET { border-left-color: #64748b; opacity: .88; }
+  .card.UNCLEAR { border-left-color: #f59e0b; }
+  .card.REPLIED, .card.WAKE_ONLY { border-left-color: #22c55e; }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: .8rem; color: #94a3b8; margin-bottom: 8px; }
+  .badge { padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: .75rem; background: #334155; color: #f8fafc; }
+  .b-REPLIED, .b-WAKE_ONLY { background: #166534; color: #dcfce7; }
+  .b-UNCLEAR { background: #92400e; color: #fef3c7; }
+  .b-IGNORED, .b-DROPPED_QUIET { background: #334155; color: #cbd5e1; }
+  .b-emo { background: #1d4ed8; color: #dbeafe; }
+  .line { margin: 6px 0; font-size: .95rem; line-height: 1.4; }
+  .lbl { color: #94a3b8; font-weight: 600; margin-right: 6px; }
+  .heard { color: #fef08a; font-weight: 600; }
+  .reply { color: #86efac; }
+  .audio-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; align-items: center; }
+  .audio-box { flex: 1; min-width: 240px; background: #0f172a; padding: 8px; border-radius: 8px; }
+  .audio-box span { display: block; font-size: .75rem; color: #94a3b8; margin-bottom: 4px; }
+  audio { width: 100%; height: 32px; }
+  .empty { text-align: center; color: #64748b; padding: 30px; background: #1e293b; border-radius: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <h1>ESP32 Live Hearing Monitor</h1>
+    <a class="nav" href="/tune">Voice Clarity Tuner &rarr;</a>
+  </div>
+
+  <div class="bar">
+    <input id="token" type="password" placeholder="Enter APP_TOKEN (e.g. thanhdeptrai)" />
+    <button onclick="saveTokenAndFetch(true)">Connect</button>
+    <button class="sec" onclick="toggleAuto()" id="autoBtn">Auto: ON</button>
+    <button class="danger" onclick="clearLogs()">Clear</button>
+  </div>
+
+  <div class="status" id="status">Enter your APP_TOKEN and click Connect.</div>
+  <div id="list"></div>
+</div>
+
+<script>
+let autoRefresh = true;
+let lastSig = "";
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+function getToken() {
+  return document.getElementById("token").value.trim();
+}
+
+function toggleAuto() {
+  autoRefresh = !autoRefresh;
+  document.getElementById("autoBtn").textContent = "Auto: " + (autoRefresh ? "ON" : "OFF");
+}
+
+function saveTokenAndFetch(force = false) {
+  const t = getToken();
+  localStorage.setItem("esp32_app_token", t);
+  fetchLogs(force);
+}
+
+async function clearLogs() {
+  const t = getToken();
+  await fetch("/api/monitor/clear", { method: "POST", headers: { "X-App-Token": t } });
+  lastSig = "";
+  fetchLogs(true);
+}
+
+async function fetchLogs(force = false) {
+  const t = getToken();
+  const status = document.getElementById("status");
+  if (!t) {
+    status.textContent = "Enter your APP_TOKEN to view live microphone captures.";
+    return;
+  }
+
+  try {
+    const res = await fetch("/api/monitor", { headers: { "X-App-Token": t } });
+    if (!res.ok) {
+      status.textContent = "Auth error (" + res.status + ") — check APP_TOKEN.";
+      return;
+    }
+    const items = await res.json();
+    const sig = items.map(x => x.id + ":" + x.status).join(",");
+    status.textContent = "Connected (" + items.length + " recent clips) • Updated " + new Date().toLocaleTimeString();
+
+    if (!force && sig === lastSig) return;
+    lastSig = sig;
+
+    const list = document.getElementById("list");
+    if (items.length === 0) {
+      list.innerHTML = '<div class="empty">No audio received yet. Say "Nova" or hold BOOT on your ESP32!</div>';
+      return;
+    }
+
+    const qTok = encodeURIComponent(t);
+    list.innerHTML = items.map(it => `
+      <div class="card ${esc(it.status)}">
+        <div class="meta">
+          <span class="badge b-${esc(it.status)}">${esc(it.status)}</span>
+          ${it.emotion ? `<span class="badge b-emo">${esc(it.emotion.toUpperCase())}</span>` : ""}
+          <span>#${it.id} • ${esc(it.time)}</span>
+          <span>Mode: ${esc(it.mode)}</span>
+          <span>${it.duration_s}s • RMS:${it.rms} • Peak:${it.peak}</span>
+        </div>
+        <div class="line"><span class="lbl">Robot heard:</span><span class="heard">${esc(it.heard)}</span></div>
+        ${it.reply ? `<div class="line"><span class="lbl">Robot replied:</span><span class="reply">${esc(it.reply)}</span></div>` : ""}
+        <div class="audio-row">
+          ${it.has_clean ? `
+            <div class="audio-box">
+              <span>Cleaned Audio (sent to Gemini)</span>
+              <audio controls preload="none" src="/api/monitor/${it.id}/audio?kind=clean&token=${qTok}"></audio>
+            </div>` : ""}
+          ${it.has_raw ? `
+            <div class="audio-box">
+              <span>Raw INMP441 Mic Audio</span>
+              <audio controls preload="none" src="/api/monitor/${it.id}/audio?kind=raw&token=${qTok}"></audio>
+            </div>` : ""}
+        </div>
+      </div>
+    `).join("");
+  } catch (err) {
+    status.textContent = "Connection error: " + err;
+  }
+}
+
+document.getElementById("token").value = localStorage.getItem("esp32_app_token") || "";
+if (getToken()) fetchLogs(true);
+setInterval(() => { if (autoRefresh && getToken()) fetchLogs(false); }, 2500);
+</script>
+</body>
+</html>
+"""
+
+
+# --- Web Voice Tuner UI (/tune) ---
 TUNER_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -184,7 +426,9 @@ TUNER_HTML = r"""<!DOCTYPE html>
 <style>
   body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 16px; }
   .card { max-width: 560px; margin: 0 auto; background: #1e293b; border-radius: 14px; padding: 20px; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
-  h1 { font-size: 1.25rem; margin: 0 0 14px; color: #38bdf8; }
+  .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+  h1 { font-size: 1.25rem; margin: 0; color: #38bdf8; }
+  a.nav { color: #93c5fd; text-decoration: none; font-size: .85rem; border: 1px solid #334155; padding: 5px 10px; border-radius: 8px; }
   label { display: flex; justify-content: space-between; font-size: .9rem; margin-top: 12px; color: #cbd5e1; }
   .val { color: #38bdf8; font-weight: 600; }
   input[type=range], select, input[type=text], input[type=password], textarea {
@@ -208,7 +452,10 @@ TUNER_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="card">
-  <h1>ESP32 Voice Clarity Tuner</h1>
+  <div class="top">
+    <h1>ESP32 Voice Clarity Tuner</h1>
+    <a class="nav" href="/monitor">Hearing Monitor &rarr;</a>
+  </div>
 
   <label>APP_TOKEN (same as Render secret)</label>
   <input id="token" type="password" placeholder="Enter your APP_TOKEN" />
@@ -336,7 +583,7 @@ async function saveAndPreview() {
     const player = document.getElementById("player");
     player.src = URL.createObjectURL(blob);
     await player.play();
-    status.textContent = "Saved live! Now tap or hold BOOT on your ESP32 to hear these settings.";
+    status.textContent = "Saved live! Now press BOOT on your ESP32 to hear these settings.";
   } catch (err) {
     status.textContent = "Request failed: " + err;
   }
@@ -372,7 +619,52 @@ init();
 
 @app.get("/")
 async def health():
-    return {"status": "ok", "wake_words": WAKE_WORDS, "tuner": "/tune"}
+    return {
+        "status": "ok",
+        "wake_words": WAKE_WORDS,
+        "tuner": "/tune",
+        "monitor": "/monitor",
+        "emotions": sorted(VALID_EMOTIONS),
+    }
+
+
+@app.get("/monitor", response_class=HTMLResponse)
+async def hearing_monitor_page():
+    return HTMLResponse(content=MONITOR_HTML)
+
+
+@app.get("/api/monitor")
+async def get_hearing_logs(request: Request):
+    if not check_token(request, allow_query=True):
+        return Response(content="Unauthorized", status_code=401)
+
+    summary = [
+        {k: v for k, v in item.items() if k not in ("raw_wav", "clean_wav")}
+        for item in HEARING_HISTORY
+    ]
+    return JSONResponse(content=summary)
+
+
+@app.post("/api/monitor/clear")
+async def clear_hearing_logs(request: Request):
+    if not check_token(request, allow_query=True):
+        return Response(content="Unauthorized", status_code=401)
+    HEARING_HISTORY.clear()
+    return {"cleared": True}
+
+
+@app.get("/api/monitor/{event_id}/audio")
+async def get_hearing_audio(event_id: int, request: Request, kind: str = "clean"):
+    if not check_token(request, allow_query=True):
+        return Response(content="Unauthorized", status_code=401)
+
+    for item in HEARING_HISTORY:
+        if item["id"] == event_id:
+            data = item["raw_wav"] if kind == "raw" else item["clean_wav"]
+            if len(data) <= 44:
+                return Response(content="No audio stored", status_code=404)
+            return Response(content=data, media_type="audio/wav")
+    return Response(content="Not found", status_code=404)
 
 
 @app.get("/tune", response_class=HTMLResponse)
@@ -409,7 +701,11 @@ async def greeting_endpoint(request: Request):
     reply_pcm = await text_to_pcm16k_mono(reply_text, cfg)
     text_bytes = reply_text.encode("utf-8")
     payload = struct.pack("<I", len(text_bytes)) + text_bytes + reply_pcm
-    return Response(content=payload, media_type="application/octet-stream")
+    return Response(
+        content=payload,
+        media_type="application/octet-stream",
+        headers={"X-Emotion": "happy"},
+    )
 
 
 @app.post("/chat")
@@ -418,35 +714,79 @@ async def chat_endpoint(request: Request):
         if not check_token(request):
             return Response(content="Unauthorized", status_code=401)
 
+        skip_wake = request.headers.get("x-skip-wakeword") == "1"
+        mode_label = "BOOT / Follow-up" if skip_wake else "Wake-word"
+
         raw_pcm = await request.body()
-        cleaned_pcm, has_speech = clean_mic_pcm16k(raw_pcm)
+        raw_wav = pcm16_to_wav(raw_pcm, sample_rate=16000) if len(raw_pcm) >= 2 else b""
+        cleaned_pcm, has_speech, stats = clean_mic_pcm16k(raw_pcm)
+
         if not has_speech:
-            print("Dropped empty/rumble clip before Gemini")
+            if skip_wake:
+                print(f"[{mode_label}] Too quiet (RMS={stats['rms']:.4f}) -> Xin mời nói lại!")
+                log_hearing_event(
+                    mode=mode_label, status="UNCLEAR",
+                    heard="(âm thanh quá nhỏ / chỉ có tiếng ồn nền)",
+                    emotion="confused", reply="Xin mời nói lại!",
+                    stats=stats, raw_wav=raw_wav, clean_wav=b"",
+                )
+                return await pack_reply("Xin mời nói lại!", follow_up=True, emotion="confused", unclear=True)
+
+            print(f"[{mode_label}] Dropped quiet/rumble clip (RMS={stats['rms']:.4f})")
+            log_hearing_event(
+                mode=mode_label, status="DROPPED_QUIET",
+                heard="(quá nhỏ / chỉ có tạp âm nền - bỏ qua trước khi gọi AI)",
+                emotion="", reply="",
+                stats=stats, raw_wav=raw_wav, clean_wav=b"",
+            )
             return Response(content=b"\x00\x00\x00\x00", media_type="application/octet-stream")
 
         wav_bytes = pcm16_to_wav(cleaned_pcm, sample_rate=16000)
-        skip_wake = request.headers.get("x-skip-wakeword") == "1"
 
         if skip_wake:
             prompt = (
-                "Listen to the audio clip (Vietnamese or English).\n"
-                "1. If it is only silence, background noise, or unintelligible, reply with ONLY: IGNORE\n"
-                "2. Otherwise, reply naturally in the same language (prefer Vietnamese if spoken in Vietnamese) "
-                "in 1-2 short conversational sentences (max 150 chars, plain text, no markdown or emojis)."
+                "Listen carefully to the audio clip (Vietnamese or English), analyzing BOTH the words "
+                "and the speaker's voice tone/emotion.\n"
+                "Respond in EXACTLY 2 lines:\n"
+                "HEARD: <exact verbatim words you heard, or '(silence/noise)' if unintelligible>\n"
+                "REPLY: <one of the options below>\n"
+                "Options for REPLY:\n"
+                "1. If the audio is too quiet, muffled, noisy, or you cannot hear/understand clearly what "
+                "the speaker said, write ONLY: UNCLEAR\n"
+                "2. Otherwise, start with EXACTLY ONE emotion tag from "
+                "[HAPPY], [SAD], [ANGRY], [SURPRISED], [LOVE], [CONFUSED], [SLEEPY], [NEUTRAL] "
+                "matching the speaker's words and voice tone, followed by a natural reply in the same language "
+                "(prefer Vietnamese if spoken in Vietnamese) in 1-2 short sentences (max 150 chars, plain text, no markdown/emojis).\n"
+                "Example:\n"
+                "HEARD: Hôm nay mình vui quá!\n"
+                "REPLY: [HAPPY] Nghe tuyệt quá, chúc mừng bạn nhé!"
             )
         else:
             prompt = (
-                f"Listen to the audio clip (Vietnamese or English). The wake words are: {', '.join(WAKE_WORDS)} "
-                "(accept phonetically close pronunciations like 'No va oi', 'Lova oi', 'Hey No va').\n"
-                "1. If the speaker does NOT say a wake word (or it is just noise), reply with ONLY: IGNORE\n"
-                "2. If the speaker ONLY says the wake word with no question or request, reply with ONLY: WAKE_ONLY\n"
-                "3. Otherwise, ignore the wake word and answer their request naturally in the same language "
-                "in 1-2 short conversational sentences (max 150 chars, plain text, no markdown or emojis)."
+                f"Listen carefully to the audio clip (Vietnamese or English), analyzing BOTH the words "
+                f"and the speaker's voice tone/emotion.\n"
+                f"The wake words are: {', '.join(WAKE_WORDS)} "
+                f"(accept phonetically close pronunciations like 'No va oi', 'Lova oi', 'Hey No va').\n"
+                "Respond in EXACTLY 2 lines:\n"
+                "HEARD: <exact verbatim words you heard, or '(silence/noise)' if none>\n"
+                "REPLY: <one of the options below>\n"
+                "Options for REPLY:\n"
+                "1. If the speaker does NOT say a wake word (or it is just background noise/chatter), write ONLY: IGNORE\n"
+                "2. If the speaker ONLY says the wake word with no question or request, write ONLY: WAKE_ONLY\n"
+                "3. If the speaker says the wake word followed by speech that is too muffled, cut off, or unclear "
+                "to understand accurately, write ONLY: UNCLEAR\n"
+                "4. Otherwise, ignore the wake word, start with EXACTLY ONE emotion tag from "
+                "[HAPPY], [SAD], [ANGRY], [SURPRISED], [LOVE], [CONFUSED], [SLEEPY], [NEUTRAL] "
+                "matching the speaker's words and voice tone, followed by a natural reply in the same language "
+                "(prefer Vietnamese if spoken in Vietnamese) in 1-2 short sentences (max 150 chars, plain text, no markdown/emojis).\n"
+                "Example:\n"
+                "HEARD: Nova ơi hôm nay mình hơi buồn\n"
+                "REPLY: [SAD] Mình hiểu rồi, bạn đừng buồn quá nhé, có mình ở đây mà."
             )
 
         audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
 
-        reply_text = None
+        raw_ai_text = None
         last_err = None
         for model_name in MODELS_TO_TRY:
             try:
@@ -454,24 +794,38 @@ async def chat_endpoint(request: Request):
                     model=model_name,
                     contents=[prompt, audio_part],
                 )
-                reply_text = (ai_res.text or "").strip().replace("\n", " ")
-                print(f"AI ({model_name}): {reply_text}")
+                raw_ai_text = (ai_res.text or "").strip()
                 break
             except Exception as err:
                 print(f"Model {model_name} failed: {err}")
                 last_err = err
 
-        if not reply_text:
+        if not raw_ai_text:
             raise last_err
 
-        tag = reply_text.strip(" .!\"'").upper()
+        heard_text, reply_line = parse_heard_and_reply(raw_ai_text)
+        emotion, clean_body = parse_emotion_and_text(reply_line)
+        tag = clean_body.strip(" .!\"'").upper()
+
+        print(f"[{mode_label}] Heard: {heard_text} | RawReply: {reply_line}")
+
         if tag == "IGNORE":
+            if skip_wake:
+                log_hearing_event(mode_label, "UNCLEAR", heard_text, "confused", "Xin mời nói lại!", stats, raw_wav, wav_bytes)
+                return await pack_reply("Xin mời nói lại!", follow_up=True, emotion="confused", unclear=True)
+            log_hearing_event(mode_label, "IGNORED", heard_text, "", "", stats, raw_wav, wav_bytes)
             return Response(content=b"\x00\x00\x00\x00", media_type="application/octet-stream")
 
-        if tag == "WAKE_ONLY":
-            return await pack_reply("Mình nghe đây!", follow_up=True)
+        if tag == "UNCLEAR" or not clean_body:
+            log_hearing_event(mode_label, "UNCLEAR", heard_text, "confused", "Xin mời nói lại!", stats, raw_wav, wav_bytes)
+            return await pack_reply("Xin mời nói lại!", follow_up=True, emotion="confused", unclear=True)
 
-        return await pack_reply(reply_text, follow_up=False)
+        if tag == "WAKE_ONLY":
+            log_hearing_event(mode_label, "WAKE_ONLY", heard_text, "happy", "Mình nghe đây!", stats, raw_wav, wav_bytes)
+            return await pack_reply("Mình nghe đây!", follow_up=True, emotion="happy")
+
+        log_hearing_event(mode_label, "REPLIED", heard_text, emotion, clean_body, stats, raw_wav, wav_bytes)
+        return await pack_reply(clean_body, follow_up=False, emotion=emotion)
 
     except Exception as e:
         traceback.print_exc()
