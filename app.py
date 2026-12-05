@@ -15,7 +15,7 @@ from google.genai import types
 app = FastAPI()
 
 # --- Settings ---
-WAKE_WORDS = ["Hey Nova", "Nova", "Hey Gemini"]
+WAKE_WORDS = ["Nova ơi", "Nô va ơi", "Hey Nova", "Nova","Thanh"]
 MODELS_TO_TRY = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -23,14 +23,14 @@ APP_TOKEN = os.environ.get("APP_TOKEN", "")
 
 # --- Default Voice Settings (paste your tuned settings here to survive Render restarts) ---
 VOICE_CONFIG = {
-    "voice": "en-US-AriaNeural",
-    "rate": 0,          # -25 to +25 (%)
-    "pitch": 0,         # -15 to +15 (Hz)
-    "hp_hz": 200,       # High-pass bass cut (Hz) - stops small speaker rattle
-    "clarity_db": 3.0,  # Vocal presence boost at 3 kHz (dB)
-    "target_rms": 0.16, # Average loudness
-    "max_level": 0.38,  # Hard volume ceiling (lower if speaker still clips)
-    "drive": 0.0,       # 0.0 = pure clean limiter (0% harmonic distortion)
+    "voice": "vi-VN-HoaiMyNeural",  # Or "vi-VN-NamMinhNeural" for male voice
+    "rate": 0,
+    "pitch": 0,
+    "hp_hz": 200,
+    "clarity_db": 3.0,
+    "target_rms": 0.16,
+    "max_level": 0.38,
+    "drive": 0.0,
 }
 
 
@@ -380,18 +380,18 @@ async def chat_endpoint(request: Request):
 
         if skip_wake:
             prompt = (
-                "Listen to the audio clip.\n"
+                "Listen to the audio clip (likely Vietnamese).\n"
                 "1. If it is only silence, background noise, or unintelligible, reply with ONLY: IGNORE\n"
-                "2. Otherwise, answer the speaker in 1-2 short, conversational sentences "
+                "2. Otherwise, reply in natural, conversational Vietnamese in 1-2 short sentences "
                 "(max 150 chars, plain text, no markdown or emojis)."
             )
         else:
             prompt = (
-                f"Listen to the audio clip. The wake words are: {', '.join(WAKE_WORDS)}.\n"
+                f"Listen to the audio clip (likely Vietnamese). The wake words are: {', '.join(WAKE_WORDS)}.\n"
                 "1. If the speaker does NOT say one of the wake words (or it is just noise), reply with ONLY: IGNORE\n"
                 "2. If the speaker ONLY says the wake word with no question or request, reply with ONLY: WAKE_ONLY\n"
-                "3. Otherwise, ignore the wake word and answer their request in 1-2 short, conversational sentences "
-                "(max 150 chars, plain text, no markdown or emojis)."
+                "3. Otherwise, ignore the wake word and answer their request in natural, conversational Vietnamese "
+                "in 1-2 short sentences (max 150 chars, plain text, no markdown or emojis)."
             )
 
         audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
@@ -419,8 +419,7 @@ async def chat_endpoint(request: Request):
             return Response(content=b"\x00\x00\x00\x00", media_type="application/octet-stream")
 
         if tag == "WAKE_ONLY":
-            return await pack_reply("Yes, I'm listening!", follow_up=True)
-
+            return await pack_reply("Mình nghe đây!", follow_up=True)
         return await pack_reply(reply_text, follow_up=False)
 
     except Exception as e:
