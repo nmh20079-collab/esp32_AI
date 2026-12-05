@@ -7,6 +7,8 @@ import av
 import edge_tts
 import numpy as np
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
 from google import genai
 from google.genai import types
 
@@ -14,16 +16,44 @@ app = FastAPI()
 
 # --- Settings ---
 WAKE_WORDS = ["Hey Nova", "Nova", "Hey Gemini"]
-TTS_VOICE = "en-US-AriaNeural"  # For Vietnamese: "vi-VN-HoaiMyNeural"
 MODELS_TO_TRY = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
 
-# Set GEMINI_API_KEY (and optional APP_TOKEN) in your cloud host's Secrets
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 APP_TOKEN = os.environ.get("APP_TOKEN", "")
 
+# --- Default Voice Settings (paste your tuned settings here to survive Render restarts) ---
+VOICE_CONFIG = {
+    "voice": "en-US-AriaNeural",
+    "rate": 0,          # -25 to +25 (%)
+    "pitch": 0,         # -15 to +15 (Hz)
+    "hp_hz": 200,       # High-pass bass cut (Hz) - stops small speaker rattle
+    "clarity_db": 3.0,  # Vocal presence boost at 3 kHz (dB)
+    "target_rms": 0.16, # Average loudness
+    "max_level": 0.38,  # Hard volume ceiling (lower if speaker still clips)
+    "drive": 0.0,       # 0.0 = pure clean limiter (0% harmonic distortion)
+}
+
+
+class VoiceSettings(BaseModel):
+    voice: str = "en-US-AriaNeural"
+    rate: int = 0
+    pitch: int = 0
+    hp_hz: float = 200.0
+    clarity_db: float = 3.0
+    target_rms: float = 0.16
+    max_level: float = 0.38
+    drive: float = 0.0
+    test_text: str = "Hello! Testing my voice clarity on the speaker. One, two, three."
+
+
+def check_token(request: Request) -> bool:
+    if not APP_TOKEN:
+        return True
+    return request.headers.get("x-app-token") == APP_TOKEN
+
 
 def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
-    """Wraps raw 16-bit mono PCM into an in-memory WAV file for Gemini."""
+    """Wraps raw 16-bit mono PCM into an in-memory WAV file."""
     usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -34,16 +64,67 @@ def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-async def text_to_pcm24k(text: str, max_level: float = 0.65) -> bytes:
-    """Generates TTS audio and outputs 24kHz stereo 16-bit PCM for MAX98357A."""
-    communicate = edge_tts.Communicate(text, TTS_VOICE)
+def process_pcm16k(raw_pcm: bytes, cfg: dict) -> bytes:
+    """Applies studio-style EQ and clean limiting tuned for small 16kHz speakers."""
+    samples = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    if len(samples) == 0:
+        return b""
+
+    # 1. Remove DC offset
+    samples = samples - float(np.mean(samples))
+
+    # 2. Zero-phase FFT EQ (High-pass bass cut + 3 kHz vocal clarity boost)
+    n = len(samples)
+    freqs = np.fft.rfftfreq(n, d=1.0 / 16000.0)
+    spec = np.fft.rfft(samples)
+
+    hp_hz = float(cfg.get("hp_hz", 200.0))
+    if hp_hz > 10.0:
+        hp_gain = 1.0 / np.sqrt(1.0 + (hp_hz / np.maximum(freqs, 1e-3)) ** 4)
+        hp_gain[0] = 0.0
+        spec *= hp_gain
+
+    clarity_db = float(cfg.get("clarity_db", 3.0))
+    if abs(clarity_db) > 0.05:
+        bell = np.exp(-0.5 * ((freqs - 3000.0) / 1100.0) ** 2)
+        spec *= 10.0 ** ((clarity_db * bell) / 20.0)
+
+    samples = np.fft.irfft(spec, n=n).astype(np.float32)
+
+    # 3. Normalize vocal loudness
+    rms = float(np.sqrt(np.mean(samples ** 2))) + 1e-6
+    target_rms = float(cfg.get("target_rms", 0.16))
+    samples = samples * (target_rms / rms)
+
+    # 4. Clean peak limiter (drive == 0) or soft knee saturation (drive > 0)
+    max_level = max(0.05, min(0.95, float(cfg.get("max_level", 0.38))))
+    drive = float(cfg.get("drive", 0.0))
+    if drive > 0.05:
+        samples = np.tanh((samples / max_level) * drive) * max_level
+    else:
+        peak = float(np.max(np.abs(samples))) + 1e-6
+        if peak > max_level:
+            samples = samples * (max_level / peak)
+
+    mono_i16 = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+    return mono_i16.tobytes()
+
+
+async def text_to_pcm16k_mono(text: str, cfg: dict | None = None) -> bytes:
+    """Generates TTS audio with live settings and outputs 16kHz mono 16-bit PCM."""
+    c = cfg or VOICE_CONFIG
+    rate_str = f"{int(c.get('rate', 0)):+d}%"
+    pitch_str = f"{int(c.get('pitch', 0)):+d}Hz"
+    voice = c.get("voice", "en-US-AriaNeural")
+
+    communicate = edge_tts.Communicate(text, voice, rate=rate_str, pitch=pitch_str)
     mp3_bytes = bytearray()
     async for chunk in communicate.stream():
         if chunk["type"] == "audio":
             mp3_bytes.extend(chunk["data"])
 
     pcm_out = bytearray()
-    resampler = av.AudioResampler(format="s16", layout="mono", rate=24000)
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
     with av.open(io.BytesIO(mp3_bytes), format="mp3") as container:
         for frame in container.decode(audio=0):
             for resampled in resampler.resample(frame):
@@ -51,42 +132,247 @@ async def text_to_pcm24k(text: str, max_level: float = 0.65) -> bytes:
         for resampled in resampler.resample(None):
             pcm_out.extend(resampled.to_ndarray().tobytes())
 
-    samples = np.frombuffer(pcm_out, dtype=np.int16).astype(np.float32) / 32768.0
-    if len(samples) > 64:
-        low = np.convolve(samples, np.ones(64, dtype=np.float32) / 64.0, mode="same")
-        samples = samples - low
-
-    rms = np.sqrt(np.mean(samples ** 2)) + 1e-6
-    samples = samples * (0.22 / rms)
-    samples = np.tanh(samples * 1.2) * max_level
-
-    mono_i16 = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
-    stereo_i16 = np.repeat(mono_i16, 2)
-    return stereo_i16.tobytes()
+    return process_pcm16k(bytes(pcm_out), c)
 
 
 async def pack_reply(reply_text: str, follow_up: bool = False) -> Response:
-    reply_pcm = await text_to_pcm24k(reply_text)
+    reply_pcm = await text_to_pcm16k_mono(reply_text)
     text_bytes = reply_text.encode("utf-8")
     payload = struct.pack("<I", len(text_bytes)) + text_bytes + reply_pcm
     headers = {"X-Follow-Up": "1"} if follow_up else {}
     return Response(content=payload, media_type="application/octet-stream", headers=headers)
 
 
+# --- Web Voice Tuner UI ---
+TUNER_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ESP32 Voice Clarity Tuner</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 16px; }
+  .card { max-width: 560px; margin: 0 auto; background: #1e293b; border-radius: 14px; padding: 20px; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+  h1 { font-size: 1.25rem; margin: 0 0 14px; color: #38bdf8; }
+  label { display: flex; justify-content: space-between; font-size: .9rem; margin-top: 12px; color: #cbd5e1; }
+  .val { color: #38bdf8; font-weight: 600; }
+  input[type=range], select, input[type=text], input[type=password], textarea {
+    width: 100%; box-sizing: border-box; margin-top: 4px;
+    background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 8px 10px;
+  }
+  input[type=range] { padding: 0; accent-color: #38bdf8; }
+  .presets { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 12px 0; }
+  button {
+    cursor: pointer; border: none; border-radius: 8px; padding: 10px 12px;
+    font-weight: 600; font-size: .9rem; background: #334155; color: #f8fafc;
+  }
+  button:hover { background: #475569; }
+  .primary { background: #0284c7; width: 100%; margin-top: 14px; padding: 12px; font-size: 1rem; }
+  .primary:hover { background: #0369a1; }
+  .row { display: flex; gap: 8px; margin-top: 10px; }
+  audio { width: 100%; margin-top: 14px; }
+  .status { margin-top: 10px; font-size: .85rem; color: #94a3b8; min-height: 1.2em; }
+  pre { background: #020617; padding: 10px; border-radius: 8px; font-size: .78rem; overflow-x: auto; color: #7dd3fc; margin-top: 12px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>ESP32 Voice Clarity Tuner</h1>
+
+  <label>APP_TOKEN (same as Render secret)</label>
+  <input id="token" type="password" placeholder="Enter your APP_TOKEN" />
+
+  <div class="presets">
+    <button onclick="applyPreset('clear')">Crystal Clear (0% Clip)</button>
+    <button onclick="applyPreset('tiny')">Tiny Speaker Anti-Rattle</button>
+    <button onclick="applyPreset('loud')">Louder &amp; Punchy</button>
+    <button onclick="applyPreset('vi')">Vietnamese Clear</button>
+  </div>
+
+  <label>TTS Voice</label>
+  <select id="voice">
+    <option value="en-US-AriaNeural">en-US-AriaNeural (Female, Crisp)</option>
+    <option value="en-US-JennyNeural">en-US-JennyNeural (Female, Natural)</option>
+    <option value="en-US-AndrewNeural">en-US-AndrewNeural (Male, Clear)</option>
+    <option value="en-US-GuyNeural">en-US-GuyNeural (Male, Warm)</option>
+    <option value="en-GB-SoniaNeural">en-GB-SoniaNeural (UK Female)</option>
+    <option value="vi-VN-HoaiMyNeural">vi-VN-HoaiMyNeural (Vietnamese Female)</option>
+    <option value="vi-VN-NamMinhNeural">vi-VN-NamMinhNeural (Vietnamese Male)</option>
+  </select>
+
+  <label>Speech Speed <span class="val" id="v_rate">0%</span></label>
+  <input id="rate" type="range" min="-25" max="25" step="1" value="0" />
+
+  <label>Pitch <span class="val" id="v_pitch">0 Hz</span></label>
+  <input id="pitch" type="range" min="-15" max="15" step="1" value="0" />
+
+  <label>Bass Cut (High-Pass) <span class="val" id="v_hp_hz">200 Hz</span></label>
+  <input id="hp_hz" type="range" min="0" max="400" step="10" value="200" />
+
+  <label>Vocal Clarity Boost (3 kHz) <span class="val" id="v_clarity_db">+3.0 dB</span></label>
+  <input id="clarity_db" type="range" min="-2" max="6" step="0.5" value="3.0" />
+
+  <label>Average Loudness (RMS) <span class="val" id="v_target_rms">0.16</span></label>
+  <input id="target_rms" type="range" min="0.06" max="0.30" step="0.01" value="0.16" />
+
+  <label>Volume Ceiling (Max Level) <span class="val" id="v_max_level">0.38</span></label>
+  <input id="max_level" type="range" min="0.10" max="0.85" step="0.02" value="0.38" />
+
+  <label>Soft Saturation Drive (0 = Pure Clean) <span class="val" id="v_drive">0.0</span></label>
+  <input id="drive" type="range" min="0" max="1.6" step="0.1" value="0" />
+
+  <label>Test Sentence</label>
+  <textarea id="test_text" rows="2">Hello! Testing my voice clarity on the speaker. One, two, three.</textarea>
+
+  <button class="primary" onclick="saveAndPreview()">Apply Live to ESP32 &amp; Preview Here</button>
+  <audio id="player" controls></audio>
+  <div class="status" id="status">Ready. Changes apply immediately to your ESP32.</div>
+
+  <div class="row">
+    <button style="flex:1" onclick="copyPython()">Copy Python Defaults for app.py</button>
+  </div>
+  <pre id="pyOut"></pre>
+</div>
+
+<script>
+const FIELDS = ["rate", "pitch", "hp_hz", "clarity_db", "target_rms", "max_level", "drive"];
+const PRESETS = {
+  clear: { voice: "en-US-AriaNeural", rate: 0, pitch: 0, hp_hz: 200, clarity_db: 3.0, target_rms: 0.16, max_level: 0.38, drive: 0.0 },
+  tiny:  { voice: "en-US-AriaNeural", rate: -5, pitch: 4, hp_hz: 280, clarity_db: 4.5, target_rms: 0.14, max_level: 0.30, drive: 0.0 },
+  loud:  { voice: "en-US-AndrewNeural", rate: 0, pitch: 0, hp_hz: 220, clarity_db: 3.5, target_rms: 0.22, max_level: 0.50, drive: 1.0 },
+  vi:    { voice: "vi-VN-HoaiMyNeural", rate: 0, pitch: 0, hp_hz: 200, clarity_db: 3.0, target_rms: 0.16, max_level: 0.38, drive: 0.0,
+           test_text: "Xin chào! Đây là bài kiểm tra độ rõ của loa trên ESP32." }
+};
+
+function getPayload() {
+  return {
+    voice: document.getElementById("voice").value,
+    rate: parseInt(document.getElementById("rate").value, 10),
+    pitch: parseInt(document.getElementById("pitch").value, 10),
+    hp_hz: parseFloat(document.getElementById("hp_hz").value),
+    clarity_db: parseFloat(document.getElementById("clarity_db").value),
+    target_rms: parseFloat(document.getElementById("target_rms").value),
+    max_level: parseFloat(document.getElementById("max_level").value),
+    drive: parseFloat(document.getElementById("drive").value),
+    test_text: document.getElementById("test_text").value.trim() || "Testing voice clarity."
+  };
+}
+
+function updateLabels() {
+  const p = getPayload();
+  document.getElementById("v_rate").textContent = (p.rate >= 0 ? "+" : "") + p.rate + "%";
+  document.getElementById("v_pitch").textContent = (p.pitch >= 0 ? "+" : "") + p.pitch + " Hz";
+  document.getElementById("v_hp_hz").textContent = p.hp_hz + " Hz";
+  document.getElementById("v_clarity_db").textContent = (p.clarity_db >= 0 ? "+" : "") + p.clarity_db.toFixed(1) + " dB";
+  document.getElementById("v_target_rms").textContent = p.target_rms.toFixed(2);
+  document.getElementById("v_max_level").textContent = p.max_level.toFixed(2);
+  document.getElementById("v_drive").textContent = p.drive === 0 ? "0.0 (Clean)" : p.drive.toFixed(1);
+
+  const cfg = { ...p };
+  delete cfg.test_text;
+  document.getElementById("pyOut").textContent = "VOICE_CONFIG = " + JSON.stringify(cfg, null, 4);
+}
+
+function applyPreset(name) {
+  const p = PRESETS[name];
+  for (const [k, v] of Object.entries(p)) {
+    const el = document.getElementById(k);
+    if (el) el.value = v;
+  }
+  updateLabels();
+}
+
+async function saveAndPreview() {
+  const status = document.getElementById("status");
+  const token = document.getElementById("token").value.trim();
+  localStorage.setItem("esp32_app_token", token);
+  status.textContent = "Applying to ESP32 & generating 16 kHz preview...";
+
+  try {
+    const res = await fetch("/api/voice/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-App-Token": token },
+      body: JSON.stringify(getPayload())
+    });
+    if (!res.ok) {
+      status.textContent = "Error " + res.status + ": " + (await res.text());
+      return;
+    }
+    const blob = await res.blob();
+    const player = document.getElementById("player");
+    player.src = URL.createObjectURL(blob);
+    await player.play();
+    status.textContent = "Saved live! Now press BOOT on your ESP32 to hear these exact settings.";
+  } catch (err) {
+    status.textContent = "Request failed: " + err;
+  }
+}
+
+function copyPython() {
+  navigator.clipboard.writeText(document.getElementById("pyOut").textContent);
+  document.getElementById("status").textContent = "Copied VOICE_CONFIG! Paste into app.py to make permanent.";
+}
+
+async function init() {
+  document.getElementById("token").value = localStorage.getItem("esp32_app_token") || "";
+  FIELDS.forEach(id => document.getElementById(id).addEventListener("input", updateLabels));
+  document.getElementById("voice").addEventListener("change", updateLabels);
+  try {
+    const res = await fetch("/api/voice");
+    if (res.ok) {
+      const cfg = await res.json();
+      for (const [k, v] of Object.entries(cfg)) {
+        const el = document.getElementById(k);
+        if (el) el.value = v;
+      }
+    }
+  } catch {}
+  updateLabels();
+}
+init();
+</script>
+</body>
+</html>
+"""
+
+
 @app.get("/")
 async def health():
-    return {"status": "ok", "wake_words": WAKE_WORDS}
+    return {"status": "ok", "wake_words": WAKE_WORDS, "tuner": "/tune"}
+
+
+@app.get("/tune", response_class=HTMLResponse)
+async def voice_tuner_page():
+    return HTMLResponse(content=TUNER_HTML)
+
+
+@app.get("/api/voice")
+async def get_voice_config():
+    return JSONResponse(content=VOICE_CONFIG)
+
+
+@app.post("/api/voice/preview")
+async def update_and_preview_voice(settings: VoiceSettings, request: Request):
+    if not check_token(request):
+        return Response(content="Invalid APP_TOKEN", status_code=401)
+
+    # Save live settings immediately for the ESP32
+    VOICE_CONFIG.update(settings.model_dump(exclude={"test_text"}))
+
+    # Return the exact processed 16 kHz audio as WAV so you hear what the ESP32 receives
+    pcm = await text_to_pcm16k_mono(settings.test_text, VOICE_CONFIG)
+    wav_bytes = pcm16_to_wav(pcm, sample_rate=16000)
+    return Response(content=wav_bytes, media_type="audio/wav")
 
 
 @app.post("/chat")
 async def chat_endpoint(request: Request):
     try:
-        # Optional simple auth check so strangers can't use your API key
-        if APP_TOKEN and request.headers.get("x-app-token") != APP_TOKEN:
+        if not check_token(request):
             return Response(content="Unauthorized", status_code=401)
 
         raw_pcm = await request.body()
-        if len(raw_pcm) < 6400:  # Ignore clicks/blips (< 0.2s at 16 kHz)
+        if len(raw_pcm) < 6400:
             return Response(content=b"\x00\x00\x00\x00", media_type="application/octet-stream")
 
         wav_bytes = pcm16_to_wav(raw_pcm, sample_rate=16000)
