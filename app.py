@@ -15,7 +15,7 @@ from google.genai import types
 app = FastAPI()
 
 # --- Settings ---
-WAKE_WORDS = ["Nova ơi", "Nô va ơi", "Hey Nova", "Nova","Duy"]
+WAKE_WORDS = ["Nova ơi", "Nô va ơi", "Hey Nova", "Nova","Thanh"]
 MODELS_TO_TRY = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -364,6 +364,21 @@ async def update_and_preview_voice(settings: VoiceSettings, request: Request):
     wav_bytes = pcm16_to_wav(pcm, sample_rate=16000)
     return Response(content=wav_bytes, media_type="audio/wav")
 
+@app.get("/greeting")
+async def greeting_endpoint(request: Request):
+    if not check_token(request):
+        return Response(content="Unauthorized", status_code=401)
+
+    # Keeps your /tune EQ & volume settings while ensuring a Vietnamese voice
+    cfg = dict(VOICE_CONFIG)
+    if not str(cfg.get("voice", "")).startswith("vi-VN"):
+        cfg["voice"] = "vi-VN-HoaiMyNeural"
+
+    reply_text = "Xin chào!"
+    reply_pcm = await text_to_pcm16k_mono(reply_text, cfg)
+    text_bytes = reply_text.encode("utf-8")
+    payload = struct.pack("<I", len(text_bytes)) + text_bytes + reply_pcm
+    return Response(content=payload, media_type="application/octet-stream")
 
 @app.post("/chat")
 async def chat_endpoint(request: Request):
