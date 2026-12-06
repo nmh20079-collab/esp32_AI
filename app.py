@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import io
 import os
 import re
+import random
 import struct
 import traceback
 import wave
@@ -35,6 +36,13 @@ APP_TOKEN = os.environ.get("APP_TOKEN", "")
 # --- In-Memory Logs & Short-Term Conversation Memory ---
 HEARING_HISTORY = deque(maxlen=15)
 CHAT_HISTORY = deque(maxlen=6)  # Keeps last 6 exchanges so follow-up Q&A stays in context
+IDLE_TALK_HISTORY = deque(maxlen=6)
+FALLBACK_IDLE_PROMPTS = [
+    ("happy", "Ê bạn ơi, yên ắng quá! Bạn đang làm gì thế, kể cho mình nghe với?"),
+    ("sleepy", "Hơi yên ắng làm mình buồn ngủ quá nè. Bạn có muốn chơi đố vui với mình không?"),
+    ("love", "Mình vẫn đang ở đây chờ bạn nhé! Hôm nay tâm trạng của bạn thế nào rồi?"),
+    ("surprised", "Ủa bạn đi đâu mất tiêu rồi? Nếu vẫn ở đây thì gọi Nova trò chuyện chút đi!"),
+]
 NEXT_EVENT_ID = 1
 
 # --- Default Voice Settings (paste your tuned /tune settings here to survive restarts) ---
@@ -721,6 +729,60 @@ async def update_and_preview_voice(settings: VoiceSettings, request: Request):
 
 
 @app.get("/greeting")
+@app.get("/idle-talk")
+async def idle_talk_endpoint(request: Request):
+    """Proactively starts a friendly conversation after ~30 seconds of silence."""
+    if not check_token(request):
+        return Response(content="Unauthorized", status_code=401)
+
+    avoid_block = ""
+    if IDLE_TALK_HISTORY:
+        avoid_block = "Do NOT repeat these recent lines:\n- " + "\n- ".join(IDLE_TALK_HISTORY) + "\n\n"
+
+    prompt = (
+        f"{format_chat_history()}"
+        f"{avoid_block}"
+        "You are Nova, a lively, friendly, talkative AI robot companion. "
+        "It has been quiet for about 30 seconds.\n"
+        "Say something spontaneous and engaging in Vietnamese to break the silence: "
+        "either playfully check what the user is doing, share a tiny fun science/tech fact, "
+        "or suggest a quick riddle, and end with a short friendly question.\n"
+        "Start with EXACTLY ONE emotion tag from [HAPPY], [SURPRISED], [LOVE], [SLEEPY], or [NEUTRAL], "
+        "followed by 1-2 natural Vietnamese sentences (max 160 chars, plain text, no markdown or emojis).\n"
+        "Example: [SLEEPY] Yên ắng quá làm mình hơi buồn ngủ rồi nè! Bạn đang bận làm bài hay rảnh để đố vui với mình không?"
+    )
+
+    emotion = "happy"
+    clean_body = ""
+    for model_name in MODELS_TO_TRY:
+        try:
+            ai_res = client.models.generate_content(model=model_name, contents=prompt)
+            raw_text = (ai_res.text or "").strip().replace("\n", " ")
+            if raw_text:
+                emotion, _, clean_body = parse_tags_and_text(raw_text)
+                break
+        except Exception as err:
+            print(f"Idle talk model {model_name} failed: {err}")
+
+    if not clean_body:
+        emotion, clean_body = random.choice(FALLBACK_IDLE_PROMPTS)
+
+    IDLE_TALK_HISTORY.append(clean_body)
+    CHAT_HISTORY.append(("(Im lặng 30 giây)", clean_body))
+    print(f"[Idle 30s] Nova [{emotion}]: {clean_body}")
+
+    log_hearing_event(
+        mode="Idle 30s",
+        status="IDLE_TALK",
+        heard="(im lặng 30 giây)",
+        emotion=emotion,
+        reply=clean_body,
+        stats={"duration_s": 0.0, "rms": 0.0, "peak": 0.0},
+        raw_wav=b"",
+        clean_wav=b"",
+    )
+
+    return await pack_reply(clean_body, follow_up=True, emotion=emotion)
 async def greeting_endpoint(request: Request):
     """Spoken automatically when the ESP32 connects to Wi-Fi successfully."""
     if not check_token(request):
