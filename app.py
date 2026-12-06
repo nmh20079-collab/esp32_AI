@@ -743,9 +743,24 @@ async def update_and_preview_voice(settings: VoiceSettings, request: Request):
 
 
 @app.get("/greeting")
+async def greeting_endpoint(request: Request):
+    """Always speaks the fixed startup introduction when Wi-Fi connects."""
+    if not check_token(request):
+        return Response(content="Unauthorized", status_code=401)
+
+    cfg = dict(VOICE_CONFIG)
+    if not str(cfg.get("voice", "")).startswith("vi-VN"):
+        cfg["voice"] = "vi-VN-HoaiMyNeural"
+
+    CHAT_HISTORY.clear()
+    CHAT_HISTORY.append(("(Robot vừa khởi động và kết nối Wi-Fi)", INTRO_TEXT))
+    print(f"[Greeting] Nova: {INTRO_TEXT}")
+    return await pack_reply(INTRO_TEXT, follow_up=True, emotion="happy", cfg=cfg)
+
+
 @app.get("/idle-talk")
 async def idle_talk_endpoint(request: Request):
-    """Proactively starts a friendly conversation after ~30 seconds of silence."""
+    """Proactively breaks the silence after idle timeout."""
     if not check_token(request):
         return Response(content="Unauthorized", status_code=401)
 
@@ -757,13 +772,12 @@ async def idle_talk_endpoint(request: Request):
         f"{format_chat_history()}"
         f"{avoid_block}"
         "You are Nova, a lively, friendly, talkative AI robot companion. "
-        "It has been quiet for about 30 seconds.\n"
+        "It has been quiet for a while.\n"
         "Say something spontaneous and engaging in Vietnamese to break the silence: "
         "either playfully check what the user is doing, share a tiny fun science/tech fact, "
         "or suggest a quick riddle, and end with a short friendly question.\n"
         "Start with EXACTLY ONE emotion tag from [HAPPY], [SURPRISED], [LOVE], [SLEEPY], or [NEUTRAL], "
-        "followed by 1-2 natural Vietnamese sentences (max 160 chars, plain text, no markdown or emojis).\n"
-        "Example: [SLEEPY] Yên ắng quá làm mình hơi buồn ngủ rồi nè! Bạn đang bận làm bài hay rảnh để đố vui với mình không?"
+        "followed by 1-2 natural Vietnamese sentences (max 160 chars, plain text, no markdown or emojis)."
     )
 
     emotion = "happy"
@@ -782,13 +796,13 @@ async def idle_talk_endpoint(request: Request):
         emotion, clean_body = random.choice(FALLBACK_IDLE_PROMPTS)
 
     IDLE_TALK_HISTORY.append(clean_body)
-    CHAT_HISTORY.append(("(Im lặng 30 giây)", clean_body))
-    print(f"[Idle 30s] Nova [{emotion}]: {clean_body}")
+    CHAT_HISTORY.append(("(Im lặng)", clean_body))
+    print(f"[Idle] Nova [{emotion}]: {clean_body}")
 
     log_hearing_event(
-        mode="Idle 30s",
+        mode="Idle",
         status="IDLE_TALK",
-        heard="(im lặng 30 giây)",
+        heard="(im lặng)",
         emotion=emotion,
         reply=clean_body,
         stats={"duration_s": 0.0, "rms": 0.0, "peak": 0.0},
