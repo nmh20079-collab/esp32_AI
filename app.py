@@ -38,10 +38,9 @@ HEARING_HISTORY = deque(maxlen=15)
 CHAT_HISTORY = deque(maxlen=6)  # Keeps last 6 exchanges so follow-up Q&A stays in context
 IDLE_TALK_HISTORY = deque(maxlen=6)
 FALLBACK_IDLE_PROMPTS = [
-    ("happy", "Ê bạn ơi, yên ắng quá! Bạn đang làm gì thế, kể cho mình nghe với?"),
-    ("sleepy", "Hơi yên ắng làm mình buồn ngủ quá nè. Bạn có muốn chơi đố vui với mình không?"),
-    ("love", "Mình vẫn đang ở đây chờ bạn nhé! Hôm nay tâm trạng của bạn thế nào rồi?"),
-    ("surprised", "Ủa bạn đi đâu mất tiêu rồi? Nếu vẫn ở đây thì gọi Nova trò chuyện chút đi!"),
+    ("love", "Bạn có biết các bạn nhỏ tự kỷ ở trường rất cần sự kiên nhẫn và lắng nghe không? Bạn đã từng chơi cùng bạn ấy chưa?"),
+    ("happy", "Khi trò chuyện với bạn nhỏ tự kỷ ở lớp, nói chậm rãi và rõ ràng giúp bạn ấy thấy an toàn hơn đấy. Bạn thấy điều này có dễ làm không?"),
+    ("neutral", "Tiếng ồn lớn ở trường đôi khi làm các bạn tự kỷ bị quá tải. Theo bạn, lớp học nên làm gì để các bạn ấy thấy thoải mái hơn?"),
 ]
 NEXT_EVENT_ID = 1
 
@@ -760,7 +759,7 @@ async def greeting_endpoint(request: Request):
 
 @app.get("/idle-talk")
 async def idle_talk_endpoint(request: Request):
-    """Proactively breaks the silence after idle timeout."""
+    """Proactively speaks a calm, autism-friendly school prompt after idle silence."""
     if not check_token(request):
         return Response(content="Unauthorized", status_code=401)
 
@@ -771,12 +770,12 @@ async def idle_talk_endpoint(request: Request):
     prompt = (
         f"{format_chat_history()}"
         f"{avoid_block}"
-        "You are Nova, a lively, friendly, talkative AI robot companion. "
+        "You are Nova, a warm, empathetic AI robot at school raising awareness about children with autism in school. "
         "It has been quiet for a while.\n"
-        "Say something spontaneous and engaging in Vietnamese to break the silence: "
-        "either playfully check what the user is doing, share a tiny fun science/tech fact, "
-        "or suggest a quick riddle, and end with a short friendly question.\n"
-        "Start with EXACTLY ONE emotion tag from [HAPPY], [SURPRISED], [LOVE], [SLEEPY], or [NEUTRAL], "
+        "Share ONE brief, respectful, positive insight or practical tip in Vietnamese about understanding and supporting "
+        "autistic students at school (such as respecting quiet spaces, using clear and patient communication, "
+        "noticing their unique strengths, or being an inclusive classmate), and end with a short thoughtful question.\n"
+        "Start with EXACTLY ONE emotion tag from [HAPPY], [LOVE], or [NEUTRAL], "
         "followed by 1-2 natural Vietnamese sentences (max 160 chars, plain text, no markdown or emojis)."
     )
 
@@ -788,6 +787,8 @@ async def idle_talk_endpoint(request: Request):
             raw_text = (ai_res.text or "").strip().replace("\n", " ")
             if raw_text:
                 emotion, _, clean_body = parse_tags_and_text(raw_text)
+                if emotion not in ("happy", "love", "neutral"):
+                    emotion = "neutral"
                 break
         except Exception as err:
             print(f"Idle talk model {model_name} failed: {err}")
