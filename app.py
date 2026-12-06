@@ -23,11 +23,18 @@ MODELS_TO_TRY = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"
 VALID_EMOTIONS = {"happy", "sad", "angry", "surprised", "love", "confused", "sleepy", "neutral"}
 VN_TZ = timezone(timedelta(hours=7))
 
+INTRO_TEXT = (
+    "Xin chào! Mình là Nova, robot trợ lý AI của bạn. "
+    "Mình đã kết nối mạng thành công rồi! "
+    "Hôm nay của bạn thế nào, có chuyện gì vui muốn kể cho mình nghe không?"
+)
+
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 APP_TOKEN = os.environ.get("APP_TOKEN", "")
 
-# --- In-Memory Hearing Log (last 15 clips, ~4-6 MB RAM max) ---
+# --- In-Memory Logs & Short-Term Conversation Memory ---
 HEARING_HISTORY = deque(maxlen=15)
+CHAT_HISTORY = deque(maxlen=6)  # Keeps last 6 exchanges so follow-up Q&A stays in context
 NEXT_EVENT_ID = 1
 
 # --- Default Voice Settings (paste your tuned /tune settings here to survive restarts) ---
@@ -65,6 +72,16 @@ def check_token(request: Request, allow_query: bool = False) -> bool:
     return False
 
 
+def format_chat_history() -> str:
+    if not CHAT_HISTORY:
+        return ""
+    lines = ["Recent conversation context (use this to understand answers to your previous question):"]
+    for user_said, nova_said in CHAT_HISTORY:
+        lines.append(f"- User: {user_said}")
+        lines.append(f"- Nova: {nova_said}")
+    return "\n".join(lines) + "\n\n"
+
+
 def log_hearing_event(
     mode: str,
     status: str,
@@ -96,15 +113,28 @@ def log_hearing_event(
     HEARING_HISTORY.appendleft(event)
 
 
-def parse_emotion_and_text(raw_text: str) -> tuple[str, str]:
-    """Extracts leading [EMOTION] tag and returns (emotion_lower, spoken_text)."""
-    m = re.match(r"^\s*\[([A-Za-z]+)\]\s*(.*)$", raw_text.strip(), flags=re.DOTALL)
-    if m:
-        emo = m.group(1).lower()
-        body = m.group(2).strip()
-        if emo in VALID_EMOTIONS:
-            return emo, body
-    return "neutral", raw_text.strip()
+def parse_tags_and_text(raw_text: str) -> tuple[str, bool, str]:
+    """Extracts leading [EMOTION] and optional [END] tags."""
+    emotion = "neutral"
+    end_chat = False
+    text = raw_text.strip()
+
+    while True:
+        m = re.match(r"^\s*\[([A-Za-z_]+)\]\s*(.*)$", text, flags=re.DOTALL)
+        if not m:
+            break
+        tag = m.group(1).lower()
+        rest = m.group(2).strip()
+        if tag in VALID_EMOTIONS:
+            emotion = tag
+            text = rest
+        elif tag in ("end", "bye", "end_chat"):
+            end_chat = True
+            text = rest
+        else:
+            break
+
+    return emotion, end_chat, text
 
 
 def parse_heard_and_reply(raw_text: str) -> tuple[str, str]:
@@ -245,9 +275,10 @@ async def pack_reply(
     follow_up: bool = False,
     emotion: str = "neutral",
     unclear: bool = False,
+    cfg: dict | None = None,
 ) -> Response:
     emo = emotion if emotion in VALID_EMOTIONS else "neutral"
-    reply_pcm = await text_to_pcm16k_mono(reply_text)
+    reply_pcm = await text_to_pcm16k_mono(reply_text, cfg)
     text_bytes = reply_text.encode("utf-8")
     payload = struct.pack("<I", len(text_bytes)) + text_bytes + reply_pcm
     headers = {"X-Emotion": emo}
@@ -650,6 +681,7 @@ async def clear_hearing_logs(request: Request):
     if not check_token(request, allow_query=True):
         return Response(content="Unauthorized", status_code=401)
     HEARING_HISTORY.clear()
+    CHAT_HISTORY.clear()
     return {"cleared": True}
 
 
@@ -690,6 +722,7 @@ async def update_and_preview_voice(settings: VoiceSettings, request: Request):
 
 @app.get("/greeting")
 async def greeting_endpoint(request: Request):
+    """Spoken automatically when the ESP32 connects to Wi-Fi successfully."""
     if not check_token(request):
         return Response(content="Unauthorized", status_code=401)
 
@@ -697,15 +730,9 @@ async def greeting_endpoint(request: Request):
     if not str(cfg.get("voice", "")).startswith("vi-VN"):
         cfg["voice"] = "vi-VN-HoaiMyNeural"
 
-    reply_text = "Xin chào!"
-    reply_pcm = await text_to_pcm16k_mono(reply_text, cfg)
-    text_bytes = reply_text.encode("utf-8")
-    payload = struct.pack("<I", len(text_bytes)) + text_bytes + reply_pcm
-    return Response(
-        content=payload,
-        media_type="application/octet-stream",
-        headers={"X-Emotion": "happy"},
-    )
+    CHAT_HISTORY.clear()
+    CHAT_HISTORY.append(("(Robot vừa khởi động và kết nối Wi-Fi)", INTRO_TEXT))
+    return await pack_reply(INTRO_TEXT, follow_up=True, emotion="happy", cfg=cfg)
 
 
 @app.post("/chat")
@@ -742,9 +769,24 @@ async def chat_endpoint(request: Request):
             return Response(content=b"\x00\x00\x00\x00", media_type="application/octet-stream")
 
         wav_bytes = pcm16_to_wav(cleaned_pcm, sample_rate=16000)
+        history_block = format_chat_history()
+
+        talkative_rules = (
+            "You are Nova, a warm, curious, expressive, and talkative AI companion robot.\n"
+            "Start REPLY with EXACTLY ONE emotion tag from "
+            "[HAPPY], [SAD], [ANGRY], [SURPRISED], [LOVE], [CONFUSED], [SLEEPY], [NEUTRAL] "
+            "matching the speaker's words and voice tone.\n"
+            "- If the speaker is saying goodbye or telling you to stop/rest (e.g. 'tạm biệt', 'thôi nghỉ đi', 'bye'), "
+            "add [END] right after the emotion tag and say a warm short goodbye without asking a question.\n"
+            "- Otherwise, reply naturally in the same language (prefer Vietnamese if spoken in Vietnamese) "
+            "in 2-3 lively conversational sentences (about 140-260 characters total, plain text, no markdown or emojis). "
+            "Share an enthusiastic thought or friendly reaction, and ALWAYS end with a curious follow-up question "
+            "to keep the conversation going.\n"
+        )
 
         if skip_wake:
             prompt = (
+                f"{history_block}"
                 "Listen carefully to the audio clip (Vietnamese or English), analyzing BOTH the words "
                 "and the speaker's voice tone/emotion.\n"
                 "Respond in EXACTLY 2 lines:\n"
@@ -753,16 +795,15 @@ async def chat_endpoint(request: Request):
                 "Options for REPLY:\n"
                 "1. If the audio is too quiet, muffled, noisy, or you cannot hear/understand clearly what "
                 "the speaker said, write ONLY: UNCLEAR\n"
-                "2. Otherwise, start with EXACTLY ONE emotion tag from "
-                "[HAPPY], [SAD], [ANGRY], [SURPRISED], [LOVE], [CONFUSED], [SLEEPY], [NEUTRAL] "
-                "matching the speaker's words and voice tone, followed by a natural reply in the same language "
-                "(prefer Vietnamese if spoken in Vietnamese) in 1-2 short sentences (max 150 chars, plain text, no markdown/emojis).\n"
+                f"2. {talkative_rules}"
                 "Example:\n"
-                "HEARD: Hôm nay mình vui quá!\n"
-                "REPLY: [HAPPY] Nghe tuyệt quá, chúc mừng bạn nhé!"
+                "HEARD: Hôm nay mình đi học hơi mệt\n"
+                "REPLY: [SAD] Ồ, nghe thương bạn quá, chắc hôm nay trên lớp nhiều bài vở lắm đúng không? "
+                "Bạn đã ăn gì ngon để nạp lại năng lượng chưa, hay để mình kể chuyện cười cho bạn đỡ mệt nhé?"
             )
         else:
             prompt = (
+                f"{history_block}"
                 f"Listen carefully to the audio clip (Vietnamese or English), analyzing BOTH the words "
                 f"and the speaker's voice tone/emotion.\n"
                 f"The wake words are: {', '.join(WAKE_WORDS)} "
@@ -775,13 +816,11 @@ async def chat_endpoint(request: Request):
                 "2. If the speaker ONLY says the wake word with no question or request, write ONLY: WAKE_ONLY\n"
                 "3. If the speaker says the wake word followed by speech that is too muffled, cut off, or unclear "
                 "to understand accurately, write ONLY: UNCLEAR\n"
-                "4. Otherwise, ignore the wake word, start with EXACTLY ONE emotion tag from "
-                "[HAPPY], [SAD], [ANGRY], [SURPRISED], [LOVE], [CONFUSED], [SLEEPY], [NEUTRAL] "
-                "matching the speaker's words and voice tone, followed by a natural reply in the same language "
-                "(prefer Vietnamese if spoken in Vietnamese) in 1-2 short sentences (max 150 chars, plain text, no markdown/emojis).\n"
+                f"4. Ignore the wake word and follow these rules: {talkative_rules}"
                 "Example:\n"
-                "HEARD: Nova ơi hôm nay mình hơi buồn\n"
-                "REPLY: [SAD] Mình hiểu rồi, bạn đừng buồn quá nhé, có mình ở đây mà."
+                "HEARD: Nova ơi mình vừa làm xong bài tập lớn rồi\n"
+                "REPLY: [HAPPY] Ôi tuyệt vời quá, chúc mừng bạn đã hoàn thành xong nhé! "
+                "Chắc bạn đã đầu tư rất nhiều công sức cho bài đó nhỉ, phần nào làm bạn thấy tâm đắc nhất thế?"
             )
 
         audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
@@ -804,7 +843,7 @@ async def chat_endpoint(request: Request):
             raise last_err
 
         heard_text, reply_line = parse_heard_and_reply(raw_ai_text)
-        emotion, clean_body = parse_emotion_and_text(reply_line)
+        emotion, end_chat, clean_body = parse_tags_and_text(reply_line)
         tag = clean_body.strip(" .!\"'").upper()
 
         print(f"[{mode_label}] Heard: {heard_text} | RawReply: {reply_line}")
@@ -821,11 +860,20 @@ async def chat_endpoint(request: Request):
             return await pack_reply("Xin mời nói lại!", follow_up=True, emotion="confused", unclear=True)
 
         if tag == "WAKE_ONLY":
-            log_hearing_event(mode_label, "WAKE_ONLY", heard_text, "happy", "Mình nghe đây!", stats, raw_wav, wav_bytes)
-            return await pack_reply("Mình nghe đây!", follow_up=True, emotion="happy")
+            wake_reply = "Mình nghe đây! Hôm nay bạn muốn trò chuyện hay hỏi mình điều gì nào?"
+            CHAT_HISTORY.append((heard_text, wake_reply))
+            log_hearing_event(mode_label, "WAKE_ONLY", heard_text, "happy", wake_reply, stats, raw_wav, wav_bytes)
+            return await pack_reply(wake_reply, follow_up=True, emotion="happy")
+
+        # Save to short-term conversation memory
+        if end_chat:
+            CHAT_HISTORY.clear()
+        else:
+            CHAT_HISTORY.append((heard_text, clean_body))
 
         log_hearing_event(mode_label, "REPLIED", heard_text, emotion, clean_body, stats, raw_wav, wav_bytes)
-        return await pack_reply(clean_body, follow_up=False, emotion=emotion)
+        # Keep listening for the user's answer to Nova's follow-up question unless [END]
+        return await pack_reply(clean_body, follow_up=not end_chat, emotion=emotion)
 
     except Exception as e:
         traceback.print_exc()
