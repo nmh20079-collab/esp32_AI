@@ -254,17 +254,31 @@ def process_pcm16k(raw_pcm: bytes, cfg: dict) -> bytes:
 
 
 async def text_to_pcm16k_mono(text: str, cfg: dict | None = None) -> bytes:
-    """Generates TTS audio with live settings and outputs 16kHz mono 16-bit PCM."""
+    """Generates TTS audio with retry on transient Edge-TTS drops and outputs 16kHz mono PCM."""
     c = cfg or VOICE_CONFIG
     rate_str = f"{int(c.get('rate', 0)):+d}%"
     pitch_str = f"{int(c.get('pitch', 0)):+d}Hz"
     voice = c.get("voice", "vi-VN-HoaiMyNeural")
 
-    communicate = edge_tts.Communicate(text, voice, rate=rate_str, pitch=pitch_str)
     mp3_bytes = bytearray()
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            mp3_bytes.extend(chunk["data"])
+    last_err = None
+    for attempt in range(2):
+        try:
+            mp3_bytes.clear()
+            communicate = edge_tts.Communicate(text, voice, rate=rate_str, pitch=pitch_str)
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    mp3_bytes.extend(chunk["data"])
+            if len(mp3_bytes) > 0:
+                break
+            last_err = RuntimeError("Empty audio from edge-tts")
+        except Exception as err:
+            last_err = err
+            print(f"edge-tts attempt {attempt + 1} failed: {err}")
+        await asyncio.sleep(0.4)
+
+    if len(mp3_bytes) == 0:
+        raise last_err
 
     pcm_out = bytearray()
     resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
