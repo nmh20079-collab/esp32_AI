@@ -441,3 +441,9 @@ async def idle_talk(request: Request):
     if not check_token(request):
         return Response(content="Unauthorized", status_code=401)
     return await pack_reply(random.choice(IDLE_TOPICS), follow_up=True)
+@app.get("/greeting")
+async def greeting():
+    return await pack_reply(
+        "Xin chào! Tôi là Decade. "
+        "Hôm nay chúng ta cùng khám phá công nghệ nhé!"
+    )
